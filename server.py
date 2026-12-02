@@ -11,6 +11,38 @@ ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '1234')
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
+# 관리자 비밀번호 실패 횟수 제한 (방문자 IP 기준). Cloudflare 터널 뒤라 CF-Connecting-IP로만 구분한다.
+LOGIN_WINDOW = 10 * 60
+LOGIN_MAX_FAILS = 10
+_login_fails = {}
+
+
+def _client_ip(handler):
+    return handler.headers.get('CF-Connecting-IP') or 'unknown'
+
+
+def _login_limited(ip):
+    entry = _login_fails.get(ip)
+    if not entry:
+        return False
+    if time.time() - entry[1] > LOGIN_WINDOW:
+        _login_fails.pop(ip, None)
+        return False
+    return entry[0] >= LOGIN_MAX_FAILS
+
+
+def _record_login_fail(ip):
+    now = time.time()
+    if len(_login_fails) > 5000:
+        for k in [k for k, v in list(_login_fails.items()) if now - v[1] > LOGIN_WINDOW]:
+            _login_fails.pop(k, None)
+    entry = _login_fails.get(ip)
+    if not entry or now - entry[1] > LOGIN_WINDOW:
+        _login_fails[ip] = [1, now]
+    else:
+        entry[0] += 1
+
+
 def load_submissions():
     if os.path.isfile(SUBMISSIONS_FILE):
         with open(SUBMISSIONS_FILE, 'r', encoding='utf-8') as f:
@@ -89,9 +121,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             body = self.rfile.read(content_length).decode('utf-8')
             try:
                 data = json.loads(body)
+                ip = _client_ip(self)
+                if _login_limited(ip):
+                    self.send_json(429, {'error': 'Too many attempts'})
+                    return
                 if data.get('password') != ADMIN_PASSWORD:
+                    _record_login_fail(ip)
                     self.send_json(401, {'error': 'Unauthorized'})
                     return
+                _login_fails.pop(ip, None)
                 target_id = data.get('id')
                 submissions = load_submissions()
                 submissions = [s for s in submissions if s.get('id') != target_id]
@@ -125,9 +163,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.path.startswith('/api/submissions'):
             query = urllib.parse.urlparse(self.path).query
             pw = urllib.parse.parse_qs(query).get('password', [None])[0]
+        ip = _client_ip(self)
+        if _login_limited(ip):
+            self.send_json(429, {'error': 'Too many attempts'})
+            return
         if pw != ADMIN_PASSWORD:
+            _record_login_fail(ip)
             self.send_json(401, {'error': 'Unauthorized'})
             return
+        _login_fails.pop(ip, None)
         submissions = load_submissions()
         self.send_json(200, submissions)
 
